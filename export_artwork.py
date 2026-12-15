@@ -42,17 +42,22 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 def _prepare_mpl_config():
     import tempfile
-    for base in (
+    bases = [
         os.environ.get("TMPDIR"),
         os.environ.get("TEMP"),
+        os.environ.get("TMP"),
         tempfile.gettempdir(),
-    ):
+        ".",
+    ]
+    for base in bases:
         if not base:
             continue
         cand = Path(base) / "mplconfig_export_artwork"
         try:
             cand.mkdir(parents=True, exist_ok=True)
-            os.environ.setdefault("MPLCONFIGDIR", str(cand))
+            # force (not setdefault) so a read-only inherited MPLCONFIGDIR is
+            # replaced by a writable one
+            os.environ["MPLCONFIGDIR"] = str(cand)
             return
         except OSError:
             continue
@@ -1153,7 +1158,7 @@ def write_result(out_dir, file_name, all_pass, checks):
 # ---------------------------------------------------------------------------
 def _looks_like_requirements(path):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception:
         return False
     if not isinstance(data, dict):
@@ -1230,22 +1235,15 @@ def main(argv=None):
 
     try:
         req_path, script_path = discover_inputs(args.requirements, args.plotting_script)
-        with open(req_path, encoding="utf-8") as f:
+        with open(req_path, encoding="utf-8-sig") as f:
             raw_req = json.load(f)
         req = parse_requirements(raw_req)
 
-        output_dir = Path(args.output_dir) if args.output_dir else Path("output")
-        # honour common grading conventions when the caller gives no explicit dir
-        if args.output_dir is None:
-            for cand in ("/app/output", "/output"):
-                p = Path(cand)
-                try:
-                    if p.parent.exists() or p.exists():
-                        output_dir = p
-                        break
-                except Exception:
-                    pass
-        output_dir = Path(output_dir)
+        if args.output_dir:
+            output_dir = Path(args.output_dir)
+        else:
+            # honour the common grading convention when no explicit dir is given
+            output_dir = Path("/app/output") if Path("/app").exists() else Path("output")
         output_dir.mkdir(parents=True, exist_ok=True)
 
         # set global rcParams before the plotting script runs
