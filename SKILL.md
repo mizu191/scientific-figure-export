@@ -1,136 +1,93 @@
 ---
 name: scientific-figure-export
 description: >-
-  Export a matplotlib figure to TIFF / PDF / EPS exactly according to a
-  requirements JSON (file name, physical size, DPI, color mode, compression,
-  font embedding, transparency, minimum line width, file size limit) and run a
-  real-file preflight check that writes preflight.json and result.json. Use
-  when a task provides a requirements JSON plus a plotting script with
-  make_figure() and asks to export and verify a scientific figure. NOT for
-  creating new figures, data analysis, or non-matplotlib formats.
+  Export a matplotlib figure to TIFF / PDF / EPS exactly per a requirements JSON
+  (file_name, format, width_mm, max_height_mm, dpi, color_mode, compression,
+  transparency_allowed, fonts, min_line_width_pt, max_file_size_mb) and run a
+  truthful real-file preflight that writes preflight.json and result.json. Use
+  when given a requirements JSON plus a plotting script defining make_figure()
+  and asked to export and verify a scientific figure. NOT for creating new
+  figures, data analysis, or non-matplotlib formats.
 ---
 
-# Scientific Figure Export & Preflight
+# Scientific Figure Export & Preflight（规范导出与文件检查）
 
-This skill ships one deterministic runner, `export_artwork.py`, which lives in
-the **same directory as this SKILL.md**. It does three things in order:
+本 Skill 打包一个确定性脚本 `export_artwork.py`，与本 `SKILL.md` 位于同一目录。
+评测器会**静态直接执行该脚本**，不会在运行时调用 AI 现写代码，因此不要重写、
+不要重新实现、不要修改作图脚本。
 
-1. reads the requirements JSON and normalizes every field;
-2. imports the plotting script, calls `make_figure()`, configures the figure
-   (size, DPI, font, minimum line width, transparency), and exports TIFF / PDF
-   / EPS;
-3. reads the written file back and writes a truthful `preflight.json` and a
-   `result.json`.
-
-## 立刻执行（do not explore, do not re-implement）
-
-In the evaluation, run the shipped script directly. Do **not** read the script
-and rewrite it, do not re-implement the export logic, do not edit the plotting
-script. Execute exactly once:
+## 立即执行（唯一命令，执行一次）
 
 ```bash
-python3 <SKILL_DIR>/export_artwork.py <requirements.json> <plotting_script.py> <output_dir>
+python3 -X utf8 <SKILL_DIR>/export_artwork.py <要求.json> <作图脚本.py> <输出目录>
 ```
 
-`<SKILL_DIR>` is the directory containing this `SKILL.md`. The script accepts
-the three arguments in exactly this order, as required by the challenge:
+- `<要求.json>`：12 项技术要求配置（见下）。
+- `<作图脚本.py>`：定义 `make_figure()` 并返回 `matplotlib.figure.Figure` 的脚本。
+- `<输出目录>`：脚本会自动创建，并写入图文件、`preflight.json`、`result.json`。
 
-- `requirements.json` — the technical-requirements config;
-- `plotting_script.py` — a Python file defining `make_figure()` that returns a
-  matplotlib `Figure`;
-- `output_dir` — where the figure, `preflight.json` and `result.json` are
-  written (the script creates it if needed).
+完成标志：命令退出码 0（`preflight.json` 的 `all_pass == true`）；退 1 表示存在未通过项
+（预检报告仍已写出且如实记录失败项）。
 
-**Completion = the command exits with code 0 and `result.json` exists in
-`<output_dir>`.** The script also copies `result.json`, `preflight.json` and the
-figure into the parent of `<output_dir>` so both `/app/output/*` and `/app/*`
-layouts are covered. Exit code 0 plus a `result.json` is the only acceptance
-signal; do not invent extra files.
+## 输入契约（`<要求.json>` 精确 12 字段）
 
-## Locating the inputs
+| 字段 | 取值与含义 |
+| --- | --- |
+| `journal` | 期刊名称（备注，不参与导出） |
+| `file_name` | 目标导出文件名（含扩展名） |
+| `format` | `"TIFF"` / `"PDF"` / `"EPS"`（单页；PDF/EPS 矢量不栅格化） |
+| `width_mm` | 目标宽度 mm（实测误差 ≤ ±0.5 mm，内容不裁边） |
+| `max_height_mm` | 高度上限 mm（尽量保持原图纵横比） |
+| `dpi` | 300–1200；TIFF 按该 dpi 真实渲染并写 dpi 标签；PDF/EPS 内嵌位图有效分辨率 ≥ 该值 |
+| `color_mode` | 仅 TIFF：`"RGB"` / `"CMYK"` / `"Grayscale"` |
+| `compression` | 仅 TIFF：`"LZW"` 或 `null`（null = 无压缩 raw） |
+| `transparency_allowed` | 布尔；`false` 时不含半透明对象/软蒙版/Alpha，半透明按白底拼合 `c_out = alpha*c + (1-alpha)*1.0` |
+| `fonts` | 仅 PDF/EPS：`"embed"`（嵌入可编辑非 Type3 字体，文字可提取）或 `"outline"`（全部转曲，无字体、无可提取文字）；TIFF 为 `null` |
+| `min_line_width_pt` | 仅 PDF/EPS：每条描边（坐标轴/刻度/网格/误差棒/图例框/柱边/等高线）线宽 ≥ 该值（pt）；TIFF 为 `null` |
+| `max_file_size_mb` | 文件大小上限（1 MB = 1024×1024 字节） |
 
-If the task already gives explicit paths for the two inputs, use them. If not,
-locate them in this order:
+## 输出契约
 
-1. `/input/` (or any file the task points to);
-2. the current working directory;
-3. `/app/`, `/app/submission/`, `/app/input/`;
-4. any subdirectory.
+`<输出目录>` 下写出：
 
-Recognise them by content, not by filename:
+1. **图文件**：名称严格等于 `file_name`。
+2. **`preflight.json`**：真实文件实测报告，结构如下（`required`/`measured`/`pass` + 顶层 `all_pass`）：
 
-- the **requirements JSON** is a JSON object with keys such as `file_name`,
-  `filename`, `format`, `width`, `height`, `dpi`, `resolution`, `color_mode`,
-  `compression`, `figure_size` (any spelling/case);
-- the **plotting script** is a `.py` file whose source contains
-  `def make_figure(`.
-
-If the script is called with no arguments at all, it performs this discovery
-automatically. So a safe minimal invocation is simply:
-
-```bash
-python3 <SKILL_DIR>/export_artwork.py
+```json
+{
+  "file": "Fig2.pdf",
+  "checks": {
+    "format":            {"required": "PDF",   "measured": "PDF",   "pass": true},
+    "width_mm":          {"required": 89,      "measured": 88.98,   "pass": true},
+    "height_mm":         {"required": "<= 240","measured": 66.7,    "pass": true},
+    "fonts":             {"required": "embed", "measured": "TrueType", "pass": true},
+    "min_line_width_pt": {"required": ">= 0.5","measured": 0.525,   "pass": true},
+    "transparency":      {"required": "none",  "measured": "none",  "pass": true},
+    "file_size_mb":      {"required": "<= 5",  "measured": 0.041,   "pass": true}
+  },
+  "all_pass": true
+}
 ```
 
-## Choosing the output directory
+必填 `checks` 键名：
+- 所有格式必含 `format`、`width_mm`、`height_mm`、`file_size_mb`；
+- TIFF 必含 `dpi`、`color_mode`；`compression == "LZW"` 时还含 `compression`；
+- PDF/EPS 必含 `fonts`、`min_line_width_pt`；PDF 含内嵌位图时还含 `dpi`；
+- `transparency_allowed == false` 时必含 `transparency`。
 
-- If the task or the environment states an output location, pass it.
-- Otherwise use `/app/output` (create it if needed).
-- If `/app` is not writable, fall back to `./output`.
+3. **`result.json`**：平台统一约定的结果信封（`status`/`success`/`all_pass`/`file`/`outputs`）。
 
-The script always writes the figure (named exactly by the `file_name` field),
-`preflight.json`, and `result.json` into `<output_dir>`.
+## 预检实测来源（全部回读真实文件，绝不伪造）
 
-## Requirements schema the script accepts
+- TIFF：Pillow 读像素尺寸/DPI 标签/色彩模式/压缩标签(259)/Alpha；尺寸 = 像素 ÷ dpi × 25.4。
+- PDF：PyMuPDF(fitz) 读 `MediaBox`、`get_fonts()`、`get_drawings()`（线宽/透明度）、`get_images()`（位图有效 dpi）、`get_text()`（文字可提取）；无 fitz 时回退字节级解析。
+- EPS：解析 `%%BoundingBox`、`FontType 42`/`glyphshow`、`setlinewidth`。
 
-All field names are matched case- and punctuation-insensitively, and the script
-accepts many synonyms. The canonical fields are:
+## 环境约束与限制
 
-| Concern | Canonical field | Accepted spellings / notes |
-| --- | --- | --- |
-| file name | `file_name` | `filename`, `file`, `output_file`; extension chooses format when `format` is absent |
-| format | `format` | `fmt`, `file_format`, `output_format`; TIFF / PDF / EPS |
-| size | `width`, `height` | `w`/`h`, `figure_size`, `figsize`, `size`, `dimensions` (list or dict) |
-| unit | `unit` | `inch`/`in`, `cm`, `mm`, `pt`, `px`; defaults to `inch` |
-| resolution | `dpi` | `resolution`, `res`; raster (TIFF) only; defaults to 300 |
-| color mode | `color_mode` | `colorspace`, `color_space`, `mode`; RGB / CMYK / Grayscale |
-| compression | `compression` | `compress`, `compression_type`; TIFF only: none/lzw/deflate/packbits/jpeg/group4 |
-| font family | `font_family` | `font`, `font_name`, `typeface` |
-| font embedding | `embed_fonts` | `font_embed`; PDF/EPS only, defaults to true |
-| transparency | `transparent` | `transparency`, `transparent_background`; TIFF alpha or PDF background |
-| line width | `line_width` | `linewidth`, `min_line_width`, `stroke_width`; minimum, in points |
-| file size limit | `max_size` | `max_file_size`, `file_size_limit`, `max_bytes`; in bytes |
-
-## What the preflight measures (all read back from the file)
-
-`preflight.json` contains, per check, `required`, `measured` and `pass`, plus a
-top-level `all_pass`. Every `measured` value is read from the actual written
-file, never copied from the requirements:
-
-- format — magic bytes;
-- physical size — TIFF pixel count ÷ dpi; PDF `MediaBox`; EPS `BoundingBox`
-  (converted from points to inches);
-- resolution — TIFF dpi tags;
-- color mode — Pillow mode (TIFF) or the PDF/EPS color operators;
-- compression — TIFF tag 259;
-- font embedding — PDF `FontFile*` / EPS `FontType 42`;
-- transparency — TIFF alpha channel / presence of the PDF opaque background;
-- minimum line width — PDF `w` / EPS `setlinewidth` operators;
-- file size — bytes on disk;
-- readability and content completeness — the file parses/renders and the
-  content is not clipped at the canvas edge.
-
-A metric that cannot be measured is reported as `null` with `pass: null`, never
-fabricated.
-
-## Limitations (reported honestly, never claimed away)
-
-- EPS (PostScript) has no native transparency; a transparent request is
-  reported as not achievable rather than faked.
-- For PDF/EPS CMYK or Grayscale output the script post-processes the colour
-  operators; if that post-processing cannot be verified the file falls back to
-  the valid RGB original and the color-mode check reports the mismatch.
-- For raster output the minimum line width is reported from the configured
-  figure (points), not re-measured pixel-by-pixel.
-- The skill does not create figures, re-design scientific content, or convert
-  arbitrary non-matplotlib files.
+- 仅使用预装的 `matplotlib`、`numpy`、`Pillow`、`pymupdf`(fitz, 可选)、`pypdf`(可选)；
+  不依赖 Ghostscript / Inkscape 等外部程序。
+- 单案例 120 秒、无外网。
+- 内嵌低分辨率位图如实报告有效 dpi（不插值放大谎称高分辨率）；EPS 原生不支持透明，
+  如需透明会如实报告而非伪造。
+- 只做导出与检查，不新建科学内容、不分析数据、不转换非 matplotlib 文件。
