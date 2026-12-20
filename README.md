@@ -12,7 +12,7 @@ python3 -X utf8 export_artwork.py <要求.json> <作图脚本.py> <输出目录>
 - `<作图脚本.py>`：定义 `make_figure()` 并返回 `matplotlib.figure.Figure`。
 - `<输出目录>`：写出 `file_name` 图文件、`preflight.json`、`result.json`。
 
-退出码：0 = 全部检查通过；1 = 存在未通过项（预检报告仍如实写出）。
+退出码：0 = 全部检查通过；1 = 存在未通过项（预检报告仍如实写出）；4 = 输入或执行异常（尽量留下结构化失败报告）。`file_name` 仅接受单个安全文件名，不允许目录穿越。
 
 ## 依赖
 

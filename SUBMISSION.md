@@ -25,12 +25,13 @@
   1. **解析要求**：读 12 字段（`utf-8-sig` 兼容 BOM）。
   2. **载入图稿**：`importlib` 载入作图脚本并调用 `make_figure()`，关闭无关图窗。
   3. **配置图幅**：宽度取 `width_mm`、高度取 `min(width_mm × 纵横比, max_height_mm)`、设置 `dpi`；
-     先绘制使刻度/网格/图例实例化，再逐项抬升线宽（Line2D/集合/Patch 及刻度的 `_width`+`markeredgewidth`）；
-     当 `transparency_allowed=false` 时把所有半透明颜色按白底拼合 `c_out = alpha*c + (1-alpha)*1.0`；
-     最后 `tight_layout` 防裁边。
-  4. **导出**：TIFF 用画布 RGBA 缓冲 + Pillow 精确控制 RGB/CMYK/Grayscale、LZW/raw 压缩与 dpi 标签；
-     PDF/EPS 用 `fonttype=42` 嵌入 TrueType，`fonts="outline"` 时用 `TextPath` 把全部文字（含刻度、图例）
-     转成矢量路径并经 `fig.dpi_scale_trans` 适配后端，做到无字体、无可提取文字。
+     先绘制使刻度/网格/图例实例化，再逐项抬升线宽（Line2D、标记、误差棒端帽、集合、Patch、注释箭头及刻度）；
+     当 `transparency_allowed=false` 时把半透明颜色与 RGBA 位图按白底拼合，同时保留不透明深色背景；
+     清除矢量对象的栅格化标志，最后收紧排版。
+  4. **导出**：TIFF 用 Agg 画布 RGBA 缓冲 + Pillow 精确控制 RGB/CMYK/Grayscale、LZW/raw 压缩与 dpi 标签；
+     PDF/EPS 嵌入带字体程序的 Type42 TrueType。`fonts="outline"` 时按 matplotlib 原布局逐行转曲，覆盖刻度、
+     图例标题、表格、偏移文本和带框旋转注释，并冻结图例与箭头几何，做到无字体、无可提取文字且画面等价。
+     内嵌位图按原始像素量限制采样 dpi，低分辨率图不得通过插值放大虚假达标。
   5. **回读预检**：Pillow 读 TIFF、fitz 读 PDF、字节解析 EPS，逐项产出 `required/measured/pass` 与 `all_pass`。
 - 判断规则：所有 `measured` 来自实际生成文件（非照抄要求）；无法实测的项如实记 `null`/失败，不谎称已验证。
 - 复用方式：换一份要求 JSON 和作图脚本即可直接调用，无需改代码；每个案例在独立 Python 进程中运行，
@@ -38,17 +39,12 @@
 
 ## 好效果
 
-用公开契约自建样例做了端到端验证（本地 Python 3.12 / matplotlib 3.11 / Pillow，另装 PyMuPDF 以与评测环境一致）：
+按公开契约自建样例，在 Python 3.12 / matplotlib 3.11 / Pillow / PyMuPDF 1.26.6 环境中连续完成 3 轮完整验收，每轮均为 **36/36 通过**：
 
-- 9 个正例全部 `all_pass=true` 且文件可正常打开：
-  TIFF RGB+LZW(300dpi)/CMYK+raw(600dpi)/Grayscale+LZW(400dpi)/RGB 透明(保留 RGBA)；
-  PDF embed/outline/transparency_allowed=true；EPS embed/outline。
-- 6 个边界与独立性复核用例全部通过：min_line_width_pt=1.0（刻度线被正确抬升）、TIFF 1200dpi、
-  柱状图 PDF、散点 PDF（alpha=0.6 被白底拼合、实测无透明对象）、内嵌位图 PDF（有效 dpi 实测 ≈300）、
-  内嵌位图 TIFF。复核脚本用 fitz/Pillow 独立重读文件，交叉验证 `preflight.json` 的宽度、字体、最小线宽、
-  透明度、dpi 与报告一致；outline PDF 实测 `get_fonts()==[]` 且 `get_text()==""`，文字路径位置与 embed 版
-  逐条重叠。
-- 仍会失败或有限制的场景（如实记录）：内嵌低分辨率位图的有效 dpi 会如实低于要求并判失败（不做插值放大）；
-  CMYK+raw 在高 dpi 下文件体积天然偏大，超出 `max_file_size_mb` 时如实判失败；EPS 原生不支持透明。
+- 9 个主回归：TIFF RGB+LZW、CMYK+raw、Grayscale+LZW、允许透明的 RGBA；PDF embed/outline/允许透明；EPS embed/outline。
+- 6 个独立复核：1.0 pt 最小线宽、1200 dpi TIFF、柱状图、半透明散点、内嵌位图 PDF/TIFF；用 fitz/Pillow 重读并交叉验证宽度、字体、线宽、透明度与 dpi。
+- 17 个对抗用例：数学符号、图例标题、科学计数偏移、表格、多行/旋转/带框注释、RGBA 软蒙版、细标记和误差棒、干扰性 rcParams、直接构造 `Figure`、深色背景、主动栅格化矢量对象等。低分辨率位图负例按预期保留原始像素并判 `all_pass=false`。
+- 4 个安全/失败报告用例：目录穿越、缺字段、作图脚本异常、合法含空格文件名。异常路径留下结构化失败结果，恶意文件名未在输出目录外创建文件。
+- 对普通图、复杂文字图和带框旋转注释分别渲染 embed/outline 对照图，检查文字位置、图例布局、箭头、背景框和裁剪范围；outline PDF 同时满足 `get_fonts()==[]` 与 `get_text()==""`。
 
-所有验证均为实际本地运行结果，未编造任何基准分数或未做过的检查。
+无法实测的属性记为 `null` 且检查失败；超出文件大小上限或位图原生分辨率不足时不伪报通过。所有验证均为实际本地运行结果。

@@ -27,14 +27,14 @@ python3 -X utf8 <SKILL_DIR>/export_artwork.py <要求.json> <作图脚本.py> <�
 - `<输出目录>`：脚本会自动创建，并写入图文件、`preflight.json`、`result.json`。
 
 完成标志：命令退出码 0（`preflight.json` 的 `all_pass == true`）；退 1 表示存在未通过项
-（预检报告仍已写出且如实记录失败项）。
+（预检报告仍已写出且如实记录失败项）；退 4 表示输入或执行异常，并尽量留下结构化失败报告。
 
 ## 输入契约（`<要求.json>` 精确 12 字段）
 
 | 字段 | 取值与含义 |
 | --- | --- |
 | `journal` | 期刊名称（备注，不参与导出） |
-| `file_name` | 目标导出文件名（含扩展名） |
+| `file_name` | 目标导出文件名（含扩展名，仅单个安全文件名，禁止目录穿越） |
 | `format` | `"TIFF"` / `"PDF"` / `"EPS"`（单页；PDF/EPS 矢量不栅格化） |
 | `width_mm` | 目标宽度 mm（实测误差 ≤ ±0.5 mm，内容不裁边） |
 | `max_height_mm` | 高度上限 mm（尽量保持原图纵横比） |
@@ -80,8 +80,8 @@ python3 -X utf8 <SKILL_DIR>/export_artwork.py <要求.json> <作图脚本.py> <�
 ## 预检实测来源（全部回读真实文件，绝不伪造）
 
 - TIFF：Pillow 读像素尺寸/DPI 标签/色彩模式/压缩标签(259)/Alpha；尺寸 = 像素 ÷ dpi × 25.4。
-- PDF：PyMuPDF(fitz) 读 `MediaBox`、`get_fonts()`、`get_drawings()`（线宽/透明度）、`get_images()`（位图有效 dpi）、`get_text()`（文字可提取）；无 fitz 时回退字节级解析。
-- EPS：解析 `%%BoundingBox`、`FontType 42`/`glyphshow`、`setlinewidth`。
+- PDF：PyMuPDF(fitz) 读 `MediaBox`、逐字体 `extract_font()`、`get_drawings()`、`get_images()`/`get_image_rects()` 与 `get_text()`；另检查 `/SMask`、非 1 的 `/ca`/`/CA`、透明组和透明页面背景。位图 dpi 由实际像素量与页面尺寸反算，导出前还按原始像素量禁止低分辨率图上采样冒充达标。
+- EPS：优先解析 `%%HiResBoundingBox`（回退 `%%BoundingBox`）、Type42 字体程序（`sfnts`/`FontFile2`）、`glyphshow` 与实际 `setlinewidth`。
 
 ## 环境约束与限制
 
