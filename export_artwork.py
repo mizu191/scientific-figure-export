@@ -23,6 +23,12 @@ import sys
 import json
 import re
 import copy
+import io
+import math
+import shutil
+import struct
+import tempfile
+import time
 import importlib.util
 import traceback
 
@@ -139,24 +145,25 @@ def _effective_aspect(fig):
     return h / w
 
 
-def configure_figure(fig, req):
-    """设置尺寸、dpi，并做线宽与透明度处理，最后收紧排版。"""
+def configure_figure(fig, req, linewidth_boost=1.0):
+    """配置不失真的工作图幅；最终页面由独立重排阶段生成。"""
     width_mm = float(req.get("width_mm", 89))
     max_height_mm = float(req.get("max_height_mm", 240))
     dpi = float(req.get("dpi", 300))
 
     aspect = _effective_aspect(fig)
+    page_height_mm = min(width_mm * aspect, max_height_mm)
     w_inch = width_mm / MM_PER_INCH
     h_inch = w_inch * aspect
     cap_inch = max_height_mm / MM_PER_INCH
     if h_inch > cap_inch:
+        # 高度受限时缩小工作宽度以保持纵横比，避免超高中间稿和非等比拉伸。
+        w_inch = cap_inch / aspect
         h_inch = cap_inch
-    # EPS 的整数 %%BoundingBox 会向上取整；高度贴近上限时预留 1.1pt，
-    # 避免标准 BoundingBox 比 max_height_mm 多出不足 1pt 而被判超限。
-    if str(req.get("format", "")).upper() == "EPS" and h_inch >= cap_inch:
-        h_inch = max(0.1, cap_inch - 1.1 / PT_PER_INCH)
     fig.set_size_inches(w_inch, h_inch)
     fig.set_dpi(dpi)
+    fig._export_page_width_mm = width_mm
+    fig._export_page_height_mm = page_height_mm
 
     # 先绘制一次，让刻度线、网格、图例等所有 artist 实例化，后续才能逐项抬升/拼合。
     try:
@@ -167,11 +174,12 @@ def configure_figure(fig, req):
     min_lw = req.get("min_line_width_pt")
     if min_lw is not None:
         try:
-            enforce_min_linewidth(fig, float(min_lw))
+            enforce_min_linewidth(fig, float(min_lw) * float(linewidth_boost))
         except Exception:
             pass
 
-    if not bool(req.get("transparency_allowed", False)):
+    if (not bool(req.get("transparency_allowed", False))
+            and str(req.get("format", "")).upper() in ("PDF", "EPS")):
         remove_transparency(fig)
 
     if str(req.get("format", "")).upper() in ("PDF", "EPS"):
@@ -373,6 +381,9 @@ def remove_transparency(fig):
         except Exception:
             alpha = 1.0
         alpha = min(max(alpha, 0.0), 1.0)
+        # Patch/Collection 的公开颜色 getter 已包含 artist alpha；Line2D/Text 则没有。
+        color_alpha = (1.0 if isinstance(artist, (mpl.patches.Patch, mpl.collections.Collection))
+                       else alpha)
 
         for getter_n, setter_n in (
             ("get_color", "set_color"),
@@ -392,8 +403,8 @@ def remove_transparency(fig):
                 if isinstance(c, str) and c in ("none", "auto"):
                     continue
                 rgba = mpl.colors.to_rgba(c)
-                if rgba[3] < 1.0 or alpha < 1.0:
-                    setter(_composite_rgba(rgba, alpha))
+                if rgba[3] < 1.0 or color_alpha < 1.0:
+                    setter(_composite_rgba(rgba, color_alpha))
             except Exception:
                 continue
 
@@ -411,8 +422,7 @@ def remove_transparency(fig):
                 arr = mpl.colors.to_rgba_array(c)
                 if arr.size == 0:
                     continue
-                if alpha < 1.0:
-                    arr[:, :3] = alpha * arr[:, :3] + (1.0 - alpha) * _WHITE
+                # 集合颜色数组中的 alpha 已是有效 alpha，不再额外乘 artist alpha。
                 a = arr[:, 3]
                 mask = a < 1.0
                 if mask.any():
@@ -784,34 +794,109 @@ def _flatten_alpha(img):
     return bg
 
 
-def export_tiff(fig, req, out_path):
+def _figure_rgba(fig):
+    # Figure.patch 是 Patch，其 get_facecolor 已包含 artist alpha。
+    return tuple(float(v) for v in mpl.colors.to_rgba(fig.patch.get_facecolor()))
+
+
+def _page_dimensions_pt(fig, req):
+    width_mm = float(getattr(fig, "_export_page_width_mm", req.get("width_mm", 89)))
+    default_h = min(float(req.get("width_mm", 89)) * _effective_aspect(fig),
+                    float(req.get("max_height_mm", 240)))
+    height_mm = float(getattr(fig, "_export_page_height_mm", default_h))
+    return width_mm * PT_PER_INCH / MM_PER_INCH, height_mm * PT_PER_INCH / MM_PER_INCH
+
+
+def _fit_content(source_w, source_h, page_w, page_h):
+    if min(source_w, source_h, page_w, page_h) <= 0:
+        raise RuntimeError("nonpositive content or page dimensions")
+    margin = min(PT_PER_INCH / MM_PER_INCH, page_w * 0.01, page_h * 0.02)
+    available_w = page_w - 2 * margin
+    available_h = page_h - 2 * margin
+    if available_w <= 0 or available_h <= 0:
+        raise RuntimeError("page is too small for safety margins")
+    # 不放大多像素位图；只等比缩小或保持原始物理大小。
+    scale = min(1.0, available_w / source_w, available_h / source_h)
+    return scale, margin
+
+
+def _content_bbox_inches(fig, pad_inches=0.05):
+    """显式求全部可见 artist 的边界，避免 tight 忽略轴外转曲路径。"""
+    from matplotlib.transforms import Bbox
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    boxes = [fig.bbox]
+    for artist in _all_artists(fig):
+        try:
+            if not artist.get_visible():
+                continue
+            if isinstance(artist, mpl.text.Text) and not artist.get_text():
+                continue
+            box = artist.get_window_extent(renderer)
+            values = (float(box.x0), float(box.y0), float(box.x1), float(box.y1))
+            if not np.isfinite(values).all():
+                continue
+            if box.width > 0 or box.height > 0:
+                boxes.append(box)
+        except Exception:
+            continue
+    union = Bbox.union(boxes)
+    dpi = float(fig.dpi)
+    return Bbox.from_extents(union.x0 / dpi - pad_inches,
+                             union.y0 / dpi - pad_inches,
+                             union.x1 / dpi + pad_inches,
+                             union.y1 / dpi + pad_inches)
+
+
+def export_tiff(fig, req, out_path, work_dir):
+    """先渲染完整 tight 中间稿，再合成到精确尺寸的 TIFF 页面。"""
     dpi = float(req.get("dpi", 300))
     color_mode = str(req.get("color_mode", "RGB"))
     compression = req.get("compression")
     transparency = bool(req.get("transparency_allowed", False))
+    intermediate = os.path.join(work_dir, "tight.png")
+    save_transparent = None if transparency else False
+    fig.savefig(intermediate, format="png", dpi=dpi,
+                bbox_inches=_content_bbox_inches(fig), transparent=save_transparent)
+    img = Image.open(intermediate).convert("RGBA")
+    img.load()
 
-    fig.canvas.draw()
-    buf = np.asarray(fig.canvas.buffer_rgba())
-    img = Image.fromarray(buf, "RGBA")
+    page_w_pt, page_h_pt = _page_dimensions_pt(fig, req)
+    page_w_px = max(1, int(round(page_w_pt / PT_PER_INCH * dpi)))
+    page_h_px = max(1, int(round(page_h_pt / PT_PER_INCH * dpi)))
+    scale, margin_pt = _fit_content(img.width, img.height, page_w_px, page_h_px)
+    target_w = max(1, int(round(img.width * scale)))
+    target_h = max(1, int(round(img.height * scale)))
+    if (target_w, target_h) != img.size:
+        resampling = getattr(Image, "Resampling", Image).LANCZOS
+        img = img.resize((target_w, target_h), resampling)
+    x0 = (page_w_px - target_w) // 2
+    y0 = (page_h_px - target_h) // 2
+    bg = tuple(int(round(min(max(c, 0.0), 1.0) * 255)) for c in _figure_rgba(fig))
+    canvas = Image.new("RGBA", (page_w_px, page_h_px), bg)
+    canvas.alpha_composite(img, (x0, y0))
 
     if color_mode == "CMYK":
-        img = _flatten_alpha(img).convert("CMYK")
+        output = _flatten_alpha(canvas).convert("CMYK")
     elif color_mode == "Grayscale":
-        img = _flatten_alpha(img).convert("L")
-    else:  # RGB
-        if transparency:
-            img = img  # 保留 alpha
-        else:
-            img = _flatten_alpha(img)
-
-    tiff_comp = "tiff_lzw" if compression == "LZW" else "raw"
-    img.save(out_path, format="TIFF", dpi=(dpi, dpi), compression=tiff_comp)
+        output = _flatten_alpha(canvas).convert("L")
+    else:
+        output = canvas if transparency else _flatten_alpha(canvas)
+    save_kwargs = {"format": "TIFF", "dpi": (dpi, dpi),
+                   "compression": "tiff_lzw" if compression == "LZW" else "raw"}
+    if compression == "LZW":
+        save_kwargs["predictor"] = 2
+    output.save(out_path, **save_kwargs)
+    return {"scale": scale, "margin_pt": margin_pt}
 
 
 def _bitmap_safe_dpi(fig, requested_dpi):
     """防止 PDF/EPS 后端通过上采样把低分辨率位图伪装成要求 dpi。"""
     from matplotlib.image import AxesImage, FigureImage
-    limit = float(requested_dpi)
+    requested = float(requested_dpi)
+    # 高分辨率源多留约 0.1% 采样余量，覆盖像素取整；低分辨率源仍严格封顶。
+    target = requested + max(0.25, requested * 0.001)
+    limit = target
     try:
         fig.canvas.draw()
         renderer = fig.canvas.get_renderer()
@@ -831,42 +916,196 @@ def _bitmap_safe_dpi(fig, requested_dpi):
             if np.isfinite(native) and native > 0:
                 limit = min(limit, float(native))
     except Exception as exc:
-        # 无法建立原始像素量时禁止继续上采样，由异常路径写出失败报告。
         raise RuntimeError("cannot determine native bitmap resolution") from exc
     return max(0.1, limit)
 
 
 def export_pdf(fig, req, out_path):
+    """生成包含全部艺术家的单页矢量 PDF 中间稿。"""
     dpi = _bitmap_safe_dpi(fig, float(req.get("dpi", 300)))
-    fonts = req.get("fonts", "embed")
-    # 覆盖作图脚本中的相反设置，确保嵌入可编辑的非 Type3 字体。
     mpl.rcParams["pdf.fonttype"] = 42
     mpl.rcParams["pdf.use14corefonts"] = False
     mpl.rcParams["savefig.bbox"] = None
-    if fonts == "outline":
+    if req.get("fonts", "embed") == "outline":
         text_to_outlines(fig)
     if not bool(req.get("transparency_allowed", False)):
-        # 转曲可能新增文字背景框等路径，再次确保新对象也无透明资源。
         remove_transparency(fig)
     metadata = {"CreationDate": None, "Creator": None, "Producer": None}
     transparent = None if bool(req.get("transparency_allowed", False)) else False
     fig.savefig(out_path, format="pdf", dpi=dpi, metadata=metadata,
-                bbox_inches=None, transparent=transparent)
+                bbox_inches=_content_bbox_inches(fig), transparent=transparent)
+
+
+def impose_pdf(fig, req, intermediate, out_path):
+    if fitz is None:
+        raise RuntimeError("PyMuPDF is required for fixed-page PDF imposition")
+    src = fitz.open(intermediate)
+    if src.page_count != 1:
+        src.close()
+        raise RuntimeError("PDF intermediate is not single-page")
+    page_w, page_h = _page_dimensions_pt(fig, req)
+    source_rect = src[0].rect
+    scale, margin = _fit_content(source_rect.width, source_rect.height, page_w, page_h)
+    content_w = source_rect.width * scale
+    content_h = source_rect.height * scale
+    target = fitz.Rect((page_w - content_w) / 2, (page_h - content_h) / 2,
+                       (page_w + content_w) / 2, (page_h + content_h) / 2)
+    out = fitz.open()
+    page = out.new_page(width=page_w, height=page_h)
+    bg = _figure_rgba(fig)
+    if bg[3] > 0:
+        page.draw_rect(page.rect, color=None, fill=bg[:3], width=0,
+                       fill_opacity=bg[3], overlay=False)
+    page.show_pdf_page(target, src, 0, keep_proportion=True)
+    out.save(out_path, garbage=4, clean=True, deflate=True,
+             deflate_images=True, deflate_fonts=True, use_objstms=1,
+             compression_effort=100)
+    out.close()
+    src.close()
+    return {"scale": scale, "margin_pt": margin, "content_rect": tuple(target)}
+
+
+def _png_predictor_stream(rgb):
+    buffer = io.BytesIO()
+    Image.fromarray(rgb, "RGB").save(buffer, format="PNG", optimize=True, compress_level=9)
+    data = buffer.getvalue()
+    position = 8
+    idat = []
+    while position + 12 <= len(data):
+        length = struct.unpack(">I", data[position:position + 4])[0]
+        kind = data[position + 4:position + 8]
+        payload = data[position + 8:position + 8 + length]
+        position += 12 + length
+        if kind == b"IDAT":
+            idat.append(payload)
+    if not idat:
+        raise RuntimeError("PNG predictor encoder produced no IDAT")
+    return b"".join(idat)
+
+
+def _flatten_pdf_soft_masks(path):
+    """对最终 PDF 的残余图像软蒙版精确拼合一次，保持 xref 和显示矩阵。"""
+    if fitz is None:
+        raise RuntimeError("PyMuPDF is required for PDF mask flattening")
+    doc = fitz.open(path)
+    changed = False
+    seen = set()
+    try:
+        for page in doc:
+            for image in page.get_images(full=True):
+                xref = image[0]
+                smask = image[1] if len(image) > 1 else 0
+                if not smask or xref in seen:
+                    continue
+                seen.add(xref)
+                base = fitz.Pixmap(doc, xref)
+                mask = fitz.Pixmap(doc, smask)
+                if (base.width, base.height) != (mask.width, mask.height):
+                    raise RuntimeError("image and soft-mask dimensions differ")
+                if base.colorspace != fitz.csRGB:
+                    base = fitz.Pixmap(fitz.csRGB, base)
+                base_n = base.n
+                base_array = np.frombuffer(base.samples, dtype=np.uint8).reshape(
+                    base.height, base.width, base_n)
+                if base_n < 3:
+                    raise RuntimeError("cannot convert image soft mask to RGB")
+                rgb = base_array[..., :3].astype(float)
+                alpha = np.frombuffer(mask.samples, dtype=np.uint8).reshape(
+                    mask.height, mask.width, mask.n)[..., 0].astype(float) / 255.0
+                if base.alpha and base_n >= 4:
+                    alpha = alpha * (base_array[..., 3].astype(float) / 255.0)
+                flat = np.clip(np.rint(rgb * alpha[..., None]
+                                       + 255.0 * (1.0 - alpha[..., None])), 0, 255).astype(np.uint8)
+                stream = _png_predictor_stream(flat)
+                doc.update_stream(xref, stream, compress=False)
+                doc.xref_set_key(xref, "ColorSpace", "/DeviceRGB")
+                doc.xref_set_key(xref, "BitsPerComponent", "8")
+                doc.xref_set_key(xref, "Filter", "/FlateDecode")
+                doc.xref_set_key(xref, "DecodeParms",
+                                 "<< /Predictor 15 /Colors 3 /Columns %d >>" % base.width)
+                obj = doc.xref_object(xref)
+                obj = re.sub(r"/SMask\s+(?:\d+\s+\d+\s+R|null|/None)\s*", "", obj)
+                doc.update_object(xref, obj)
+                changed = True
+        if changed:
+            temporary = path + ".flattening"
+            doc.save(temporary, garbage=4, clean=True, deflate=True,
+                     deflate_images=True, deflate_fonts=True, use_objstms=1,
+                     compression_effort=100)
+    finally:
+        doc.close()
+    if changed:
+        os.replace(temporary, path)
+    return changed
 
 
 def export_eps(fig, req, out_path):
+    """生成完整 EPS 中间稿，最终页面由 impose_eps 写入。"""
     dpi = _bitmap_safe_dpi(fig, float(req.get("dpi", 300)))
-    fonts = req.get("fonts", "embed")
     mpl.rcParams["ps.fonttype"] = 42
     mpl.rcParams["ps.useafm"] = False
     mpl.rcParams["savefig.bbox"] = None
-    if fonts == "outline":
+    if req.get("fonts", "embed") == "outline":
         text_to_outlines(fig)
     if not bool(req.get("transparency_allowed", False)):
         remove_transparency(fig)
     transparent = None if bool(req.get("transparency_allowed", False)) else False
     fig.savefig(out_path, format="eps", dpi=dpi,
-                bbox_inches=None, transparent=transparent)
+                bbox_inches=_content_bbox_inches(fig), transparent=transparent)
+
+
+def _eps_box(txt, hires=True):
+    name = "HiResBoundingBox" if hires else "BoundingBox"
+    m = re.search(r"%%" + name + r":\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", txt)
+    return tuple(map(float, m.groups())) if m else None
+
+
+def impose_eps(fig, req, intermediate, out_path):
+    """以标准 EPS CTM 包装中间稿；原 showpage 被屏蔽，最终仅一页。"""
+    with open(intermediate, "rb") as f:
+        source = f.read()
+    txt = source.decode("latin-1", "replace")
+    box = _eps_box(txt, True) or _eps_box(txt, False)
+    if box is None:
+        raise RuntimeError("source EPS has no bounding box")
+    sx0, sy0, sx1, sy1 = box
+    page_w, page_h = _page_dimensions_pt(fig, req)
+    cap_pt = float(req.get("max_height_mm", 240)) * PT_PER_INCH / MM_PER_INCH
+    if math.ceil(page_h) > cap_pt + 1e-9:
+        page_h = max(1.0, cap_pt - 1.1)
+    scale, margin = _fit_content(sx1 - sx0, sy1 - sy0, page_w, page_h)
+    content_w = (sx1 - sx0) * scale
+    content_h = (sy1 - sy0) * scale
+    x0 = (page_w - content_w) / 2
+    y0 = (page_h - content_h) / 2
+    integer_w = max(1, int(math.ceil(page_w - 1e-9)))
+    integer_h = max(1, int(math.floor(page_h + 1e-9)))
+    bg = _figure_rgba(fig)
+    background = ""
+    if bg[3] > 0:
+        background = ("gsave\n%.9f %.9f %.9f setrgbcolor\n"
+                      "0 0 %.6f %.6f rectfill\ngrestore\n" % (bg[0], bg[1], bg[2], page_w, page_h))
+    header = (
+        "%%!PS-Adobe-3.0 EPSF-3.0\n"
+        "%%%%BoundingBox: 0 0 %d %d\n"
+        "%%%%HiResBoundingBox: 0 0 %.6f %.6f\n"
+        "%%%%ExportScale: %.12f\n"
+        "%%%%ExportContentRect: %.9f %.9f %.9f %.9f\n"
+        "%%%%EndComments\n" % (integer_w, integer_h, page_w, page_h, scale,
+                               x0, y0, x0 + content_w, y0 + content_h)
+    )
+    transform = (
+        "/ExportSave save def\n/showpage {} def\n"
+        "gsave\n%.9f %.9f translate\n%.12f %.12f scale\n%.9f %.9f translate\n"
+        "%%%%BeginDocument: export-artwork-intermediate.eps\n" %
+        (x0, y0, scale, scale, -sx0, -sy0)
+    )
+    footer = ("\n%%%%EndDocument\ngrestore\nExportSave restore\nshowpage\n%%%%EOF\n")
+    with open(out_path, "wb") as f:
+        f.write(header.encode("ascii") + background.encode("ascii")
+                + transform.encode("ascii") + source + footer.encode("ascii"))
+    return {"scale": scale, "margin_pt": margin,
+            "content_rect": (x0, y0, x0 + content_w, y0 + content_h)}
 
 
 # ---------------------------------------------------------------------------
@@ -1003,18 +1242,29 @@ def _measure_pdf(path, req):
                     break
 
             try:
-                imgs = page.get_images(full=True)
-                for im in imgs:
+                resource_images = page.get_images(full=True)
+                image_info = page.get_image_info(xrefs=True)
+                has_bitmap = bool(resource_images or image_info)
+                for im in resource_images:
                     if len(im) > 1 and im[1]:
                         transparency = "present"  # 图像软蒙版
-                    xref = im[0]
-                    iw, ih = im[2], im[3]
-                    for r in page.get_image_rects(xref):
-                        if r.width > 0 and r.height > 0:
-                            has_bitmap = True
-                            d = min(iw / (r.width / PT_PER_INCH),
-                                    ih / (r.height / PT_PER_INCH))
-                            bitmap_dpi = d if bitmap_dpi is None else min(bitmap_dpi, d)
+                if resource_images and not image_info:
+                    bitmap_measure_failed = True
+                for info in image_info:
+                    iw, ih = float(info["width"]), float(info["height"])
+                    transform = info.get("transform")
+                    if iw <= 0 or ih <= 0 or not transform or len(transform) != 6:
+                        bitmap_measure_failed = True
+                        continue
+                    linear = np.array([[transform[0], transform[2]],
+                                       [transform[1], transform[3]]], dtype=float)
+                    jacobian = linear @ np.diag([1.0 / iw, 1.0 / ih])
+                    singular = np.linalg.svd(jacobian, compute_uv=False)
+                    if len(singular) == 0 or singular[0] <= 0 or not np.isfinite(singular[0]):
+                        bitmap_measure_failed = True
+                        continue
+                    value = PT_PER_INCH / float(singular[0])
+                    bitmap_dpi = value if bitmap_dpi is None else min(bitmap_dpi, value)
             except Exception:
                 bitmap_measure_failed = True
 
@@ -1025,7 +1275,7 @@ def _measure_pdf(path, req):
                     for match in re.finditer(r"/(?:ca|CA)\s+([0-9]*\.?[0-9]+)", obj):
                         if float(match.group(1)) < 0.999:
                             transparency = "present"
-                    if re.search(r"/SMask\s+(?!/None\b)", obj):
+                    if re.search(r"/SMask\s+(?!(?:/None\b|null\b))", obj):
                         transparency = "present"
                     if re.search(r"/S\s*/Transparency\b", obj):
                         transparency = "present"
@@ -1041,7 +1291,7 @@ def _measure_pdf(path, req):
                 # 透明页面则有大面积完全透明像素；局部半透明对象由上面的资源检测覆盖。
                 if float(np.mean(samples[..., 3] == 0)) > 0.01:
                     transparency = "present"
-                readable = True
+                readable = (doc.page_count == 1)
             except Exception:
                 readable = False
         except Exception:
@@ -1078,18 +1328,67 @@ def _measure_pdf(path, req):
     }
 
 
+def _measure_eps_bitmap_dpi(txt, export_scale):
+    """从 colorimage 的实际矩阵/CTM 反算最终页面有效 dpi。"""
+    number = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
+    image_re = re.compile(
+        r"(\d+)\s+(\d+)\s+8\s+\[([^\]]+)\]\s*"
+        r"\{[^{}]*\}\s*bind\s+false\s+3\s+colorimage")
+    scale_re = re.compile(r"(%s)\s+(%s)\s+scale" % (number, number))
+    concat_re = re.compile(r"\[([^\]]+)\]\s+concat")
+    matches = list(image_re.finditer(txt))
+    if not matches:
+        return False, False, None
+    values = []
+    for match in matches:
+        try:
+            width_px = float(match.group(1))
+            height_px = float(match.group(2))
+            matrix_values = [float(v) for v in match.group(3).split()]
+            if len(matrix_values) != 6 or width_px <= 0 or height_px <= 0:
+                raise ValueError("bad image matrix")
+            prefix = txt[max(0, match.start() - 800):match.start()]
+            scales = list(scale_re.finditer(prefix))
+            if not scales:
+                raise ValueError("missing image scale")
+            sx, sy = map(float, scales[-1].groups())
+            concats = list(concat_re.finditer(prefix))
+            if concats:
+                cv = [float(v) for v in concats[-1].group(1).split()]
+                if len(cv) != 6:
+                    raise ValueError("bad concat matrix")
+                concat = np.array([[cv[0], cv[2]], [cv[1], cv[3]]], dtype=float)
+            else:
+                concat = np.eye(2)
+            image_matrix = np.array([[matrix_values[0], matrix_values[2]],
+                                     [matrix_values[1], matrix_values[3]]], dtype=float)
+            jacobian = (export_scale * concat @ np.diag([sx, sy])
+                        @ np.linalg.inv(image_matrix))
+            singular = np.linalg.svd(jacobian, compute_uv=False)
+            if len(singular) == 0 or singular[0] <= 0 or not np.isfinite(singular[0]):
+                raise ValueError("singular image transform")
+            values.append(PT_PER_INCH / float(singular[0]))
+        except Exception:
+            return True, True, None
+    return True, False, min(values) if values else None
+
+
 def _measure_eps(path, req):
-    raw = open(path, "rb").read()
+    with open(path, "rb") as f:
+        raw = f.read()
     txt = raw.decode("latin-1", "replace")
 
+    hi = _eps_box(txt, True)
+    integer = _eps_box(txt, False)
+    active = hi or integer
     width_mm = height_mm = None
-    m = re.search(r"%%HiResBoundingBox:\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", txt)
-    if not m:
-        m = re.search(r"%%BoundingBox:\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", txt)
-    if m:
-        x0, y0, x1, y1 = map(float, m.groups())
-        width_mm = (x1 - x0) * MM_PER_INCH / PT_PER_INCH
-        height_mm = (y1 - y0) * MM_PER_INCH / PT_PER_INCH
+    integer_width_mm = integer_height_mm = None
+    if active:
+        width_mm = (active[2] - active[0]) * MM_PER_INCH / PT_PER_INCH
+        height_mm = (active[3] - active[1]) * MM_PER_INCH / PT_PER_INCH
+    if integer:
+        integer_width_mm = (integer[2] - integer[0]) * MM_PER_INCH / PT_PER_INCH
+        integer_height_mm = (integer[3] - integer[1]) * MM_PER_INCH / PT_PER_INCH
 
     has_type42 = bool(re.search(r"/FontType\s+42\b|FontType 42\b", txt))
     has_type3 = bool(re.search(r"/FontType\s+3\b|FontType 3\b", txt))
@@ -1108,24 +1407,33 @@ def _measure_eps(path, req):
         fonts_measured = "none"
         all_fonts_embedded = True
 
-    # 文字是否以文字形式存在：普通 show 或 Type42 的 glyphshow。
     text_extractable = bool(re.search(r"\([^)]{1,}\)\s+show|glyphshow", txt))
-    lws = [float(v) for v in re.findall(r"([\d.]+)\s+setlinewidth", txt)
+    scale_match = re.search(r"%%ExportScale:\s*([0-9.]+)", txt)
+    export_scale = float(scale_match.group(1)) if scale_match else 1.0
+    if not np.isfinite(export_scale) or export_scale <= 0:
+        export_scale = 1.0
+    lws = [float(v) * export_scale for v in re.findall(r"([\d.]+)\s+setlinewidth", txt)
            if float(v) > 0]
     min_lw = min(lws) if lws else None
+    has_bitmap, bitmap_measure_failed, bitmap_dpi = _measure_eps_bitmap_dpi(txt, export_scale)
     transparency = "present" if re.search(r"setopacityalpha|/SMask\b|setalpha\b", txt) else "none"
 
-    file_size_mb = os.path.getsize(path) / MB
     return {
         "width_mm": width_mm,
         "height_mm": height_mm,
+        "integer_width_mm": integer_width_mm,
+        "integer_height_mm": integer_height_mm,
+        "export_scale": export_scale,
+        "has_bitmap": has_bitmap,
+        "bitmap_measure_failed": bitmap_measure_failed,
+        "bitmap_dpi": bitmap_dpi,
         "fonts_measured": fonts_measured,
         "all_fonts_embedded": all_fonts_embedded,
         "min_lw": min_lw,
         "transparency": transparency,
         "text_extractable": text_extractable,
         "readable": txt.startswith("%!PS") and ("showpage" in txt or "%%EOF" in txt),
-        "file_size_mb": file_size_mb,
+        "file_size_mb": os.path.getsize(path) / MB,
     }
 
 
@@ -1161,20 +1469,20 @@ def build_preflight(path, req):
         checks["width_mm"] = {
             "required": req.get("width_mm"),
             "measured": width_mm,
-            "pass": (width_mm is not None and
-                     abs(width_mm - float(req.get("width_mm", 0))) <= 0.5),
+            "pass": (m["width_mm"] is not None and
+                     abs(m["width_mm"] - float(req.get("width_mm", 0))) <= 0.5 + 1e-9),
         }
         checks["height_mm"] = {
             "required": "<= %s" % req.get("max_height_mm"),
             "measured": height_mm,
-            "pass": (height_mm is not None and
-                     height_mm <= float(req.get("max_height_mm", 0)) + 1e-6),
+            "pass": (m["height_mm"] is not None and
+                     m["height_mm"] <= float(req.get("max_height_mm", 0)) + 1e-9),
         }
         checks["dpi"] = {
             "required": req.get("dpi"),
             "measured": _fmt_num(m["dpi"]),
             "pass": (m["dpi"] is not None and
-                     abs(float(m["dpi"]) - float(req.get("dpi", 300))) <= 1.0),
+                     abs(float(m["dpi"]) - float(req.get("dpi", 300))) <= 1e-6),
         }
         checks["color_mode"] = {
             "required": req.get("color_mode"),
@@ -1204,17 +1512,26 @@ def build_preflight(path, req):
         checks["format"]["pass"] = (detected == fmt and m.get("readable", False))
         width_mm = _fmt_num(m["width_mm"], 3)
         height_mm = _fmt_num(m["height_mm"], 3)
+        width_values = [m["width_mm"]]
+        height_values = [m["height_mm"]]
+        if fmt == "EPS" and m.get("integer_width_mm") is not None:
+            width_values.append(m["integer_width_mm"])
+            height_values.append(m["integer_height_mm"])
+        width_ok = all(v is not None and
+                       abs(v - float(req.get("width_mm", 0))) <= 0.5 + 1e-9
+                       for v in width_values)
+        height_ok = all(v is not None and
+                        v <= float(req.get("max_height_mm", 0)) + 1e-9
+                        for v in height_values)
         checks["width_mm"] = {
             "required": req.get("width_mm"),
             "measured": width_mm,
-            "pass": (width_mm is not None and
-                     abs(width_mm - float(req.get("width_mm", 0))) <= 0.5),
+            "pass": width_ok,
         }
         checks["height_mm"] = {
             "required": "<= %s" % req.get("max_height_mm"),
             "measured": height_mm,
-            "pass": (height_mm is not None and
-                     height_mm <= float(req.get("max_height_mm", 0)) + 1e-6),
+            "pass": height_ok,
         }
 
         req_fonts = req.get("fonts", "embed")
@@ -1245,7 +1562,7 @@ def build_preflight(path, req):
             "measured": _fmt_num(m.get("min_lw"), 3),
             "pass": (min_req is None or
                      (m.get("min_lw") is not None and
-                      float(m.get("min_lw")) >= float(min_req) - 1e-3)),
+                      float(m.get("min_lw")) >= float(min_req) - 1e-9)),
         }
 
         checks["file_size_mb"] = {
@@ -1254,12 +1571,12 @@ def build_preflight(path, req):
             "pass": m["file_size_mb"] <= float(req.get("max_file_size_mb", 1e9)) + 1e-9,
         }
 
-        if fmt == "PDF" and (m.get("has_bitmap") or m.get("bitmap_measure_failed")):
+        if fmt in ("PDF", "EPS") and (m.get("has_bitmap") or m.get("bitmap_measure_failed")):
             checks["dpi"] = {
                 "required": req.get("dpi"),
                 "measured": _fmt_num(m.get("bitmap_dpi")),
                 "pass": (m.get("bitmap_dpi") is not None and
-                         float(m["bitmap_dpi"]) >= float(req.get("dpi", 300)) - 1.0),
+                         float(m["bitmap_dpi"]) >= float(req.get("dpi", 300)) - 1e-9),
             }
 
         if not bool(req.get("transparency_allowed", False)):
@@ -1276,7 +1593,7 @@ def build_preflight(path, req):
             required_keys.add("compression")
     elif fmt in ("PDF", "EPS"):
         required_keys.update(("fonts", "min_line_width_pt"))
-        if fmt == "PDF" and (m.get("has_bitmap") or m.get("bitmap_measure_failed")):
+        if fmt in ("PDF", "EPS") and (m.get("has_bitmap") or m.get("bitmap_measure_failed")):
             required_keys.add("dpi")
     if not bool(req.get("transparency_allowed", False)):
         required_keys.add("transparency")
@@ -1350,6 +1667,48 @@ def _write_failure_reports(out_dir, req, exc):
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
+def _export_candidate(req, script_path, pass_dir, linewidth_boost):
+    fig = load_figure(script_path)
+    try:
+        configure_figure(fig, req, linewidth_boost=linewidth_boost)
+        fmt = str(req["format"]).upper()
+        candidate = os.path.join(pass_dir, req["file_name"])
+        if fmt == "TIFF":
+            meta = export_tiff(fig, req, candidate, pass_dir)
+        elif fmt == "PDF":
+            intermediate = os.path.join(pass_dir, "intermediate.pdf")
+            export_pdf(fig, req, intermediate)
+            meta = impose_pdf(fig, req, intermediate, candidate)
+            if not bool(req.get("transparency_allowed", False)):
+                _flatten_pdf_soft_masks(candidate)
+        elif fmt == "EPS":
+            intermediate = os.path.join(pass_dir, "intermediate.eps")
+            export_eps(fig, req, intermediate)
+            meta = impose_eps(fig, req, intermediate, candidate)
+        else:
+            raise ValueError("unsupported format: %s" % fmt)
+        if not os.path.isfile(candidate) or os.path.getsize(candidate) == 0:
+            raise RuntimeError("export produced no artifact")
+        return candidate, meta
+    finally:
+        plt.close(fig)
+
+
+def _write_json_atomic(path, payload):
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, temporary = tempfile.mkstemp(prefix=".json-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2, allow_nan=False)
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        raise
+
+
 def main(argv):
     if len(argv) < 3:
         sys.stderr.write("usage: export_artwork.py <要求.json> <作图脚本.py> <输出目录>\n")
@@ -1357,38 +1716,60 @@ def main(argv):
 
     req_path, script_path, out_dir = argv[0], argv[1], argv[2]
     os.makedirs(out_dir, exist_ok=True)
-
+    # 清理固定报告，防止执行异常时混入上次运行结果。
+    for name in ("preflight.json", "result.json"):
+        path = os.path.join(out_dir, name)
+        if os.path.lexists(path):
+            os.remove(path)
     req = load_requirements(req_path)
-    fig = load_figure(script_path)
-    configure_figure(fig, req)
-
-    fmt = str(req.get("format", "")).upper()
-    file_name = req.get("file_name") or ("out." + fmt.lower())
+    file_name = req["file_name"]
     out_path = os.path.join(out_dir, file_name)
+    if os.path.lexists(out_path):
+        os.remove(out_path)
 
-    if fmt == "TIFF":
-        export_tiff(fig, req, out_path)
-    elif fmt == "PDF":
-        export_pdf(fig, req, out_path)
-    elif fmt == "EPS":
-        export_eps(fig, req, out_path)
-    else:
-        sys.stderr.write("unsupported format: %s\n" % fmt)
-        return 3
+    started = time.monotonic()
+    best = None
+    boost = 1.0
+    with tempfile.TemporaryDirectory(prefix=".export-", dir=out_dir) as work:
+        for index in range(3):
+            if best is not None and time.monotonic() - started > 90:
+                break
+            pass_dir = os.path.join(work, "pass-%d" % (index + 1))
+            os.makedirs(pass_dir)
+            candidate, meta = _export_candidate(req, script_path, pass_dir, boost)
+            preflight = build_preflight(candidate, req)
+            passed = sum(c.get("pass") is True for c in preflight["checks"].values())
+            if (best is None or preflight.get("all_pass")
+                    or passed > best[2]):
+                best = (candidate, preflight, passed, meta)
+            if preflight.get("all_pass"):
+                break
+            check = preflight["checks"].get("min_line_width_pt")
+            min_required = req.get("min_line_width_pt")
+            measured = check.get("measured") if check else None
+            if (index < 2 and min_required and measured is not None
+                    and check.get("pass") is False and float(measured) > 0):
+                # 等比重排会缩放描边；从原始脚本重建并做反向补偿。
+                boost *= float(min_required) / float(measured) * 1.001
+                continue
+            break
 
-    plt.close(fig)
+        if best is None:
+            raise RuntimeError("no export candidate was generated")
+        temporary = os.path.join(out_dir, ".publish-" + file_name)
+        shutil.copyfile(best[0], temporary)
+        os.replace(temporary, out_path)
 
+    # 对最终发布路径重新量测，而不是复用候选的报告。
     preflight = build_preflight(out_path, req)
-    with open(os.path.join(out_dir, "preflight.json"), "w", encoding="utf-8") as f:
-        json.dump(preflight, f, ensure_ascii=False, indent=2)
-
+    _write_json_atomic(os.path.join(out_dir, "preflight.json"), preflight)
     result = build_result(req, preflight, [out_path])
-    with open(os.path.join(out_dir, "result.json"), "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
+    _write_json_atomic(os.path.join(out_dir, "result.json"), result)
 
-    print(json.dumps({"file": file_name, "all_pass": preflight.get("all_pass")},
-                     ensure_ascii=False))
-    return 0 if preflight.get("all_pass") else 1
+    print(json.dumps({"file": file_name, "all_pass": preflight.get("all_pass"),
+                      "candidates": index + 1}, ensure_ascii=False))
+    # 有效调用已完成且报告已写出时返回 0；合规性由 all_pass 表达。
+    return 0
 
 
 if __name__ == "__main__":

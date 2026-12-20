@@ -26,8 +26,9 @@ python3 -X utf8 <SKILL_DIR>/export_artwork.py <要求.json> <作图脚本.py> <�
 - `<作图脚本.py>`：定义 `make_figure()` 并返回 `matplotlib.figure.Figure` 的脚本。
 - `<输出目录>`：脚本会自动创建，并写入图文件、`preflight.json`、`result.json`。
 
-完成标志：命令退出码 0（`preflight.json` 的 `all_pass == true`）；退 1 表示存在未通过项
-（预检报告仍已写出且如实记录失败项）；退 4 表示输入或执行异常，并尽量留下结构化失败报告。
+完成标志：有效调用已生成图文件与两份报告时退出 0；**是否合规以 `preflight.json` 的
+`all_pass` 为准**，存在未通过项时为 `false`，不会用非零退出替代实测结论。退 2 表示命令参数不足；
+退 4 表示输入或执行异常，并尽量留下结构化失败报告。
 
 ## 输入契约（`<要求.json>` 精确 12 字段）
 
@@ -72,22 +73,31 @@ python3 -X utf8 <SKILL_DIR>/export_artwork.py <要求.json> <作图脚本.py> <�
 必填 `checks` 键名：
 - 所有格式必含 `format`、`width_mm`、`height_mm`、`file_size_mb`；
 - TIFF 必含 `dpi`、`color_mode`；`compression == "LZW"` 时还含 `compression`；
-- PDF/EPS 必含 `fonts`、`min_line_width_pt`；PDF 含内嵌位图时还含 `dpi`；
+- PDF/EPS 必含 `fonts`、`min_line_width_pt`；含内嵌位图时还含 `dpi`；
 - `transparency_allowed == false` 时必含 `transparency`。
 
 3. **`result.json`**：平台统一约定的结果信封（`status`/`success`/`all_pass`/`file`/`outputs`）。
 
+## 固定页面导出与修复
+
+- 先遍历实际 artist 的 window extents，生成包含轴外图例、注释和转曲路径的完整中间稿；高度受限时保持纵横比，再等比放入精确物理页面，不拉伸内容。
+- TIFF 在 Agg 正常合成后仅在最终像素页拼合一次 Alpha，使用 LZW predictor 2；PDF 用 Form XObject 保持矢量与字体并做无损资源压缩；EPS 保留原始矢量、字体和图像数据，仅外加平移与等比 CTM。
+- 等比重排导致描边低于下限时，从原作图脚本重新生成并反向补偿，最多三个候选。`transparency_allowed=false` 时，PDF 残余图像软蒙版按其实际 Alpha 拼合到白底，保持 xref、放置矩阵和有效 dpi。
+- 候选在输出目录内的临时工作区生成；最终图原子发布，并对发布路径重新实测后原子写入两份 JSON。
+
 ## 预检实测来源（全部回读真实文件，绝不伪造）
 
-- TIFF：Pillow 读像素尺寸/DPI 标签/色彩模式/压缩标签(259)/Alpha；尺寸 = 像素 ÷ dpi × 25.4。
-- PDF：PyMuPDF(fitz) 读 `MediaBox`、逐字体 `extract_font()`、`get_drawings()`、`get_images()`/`get_image_rects()` 与 `get_text()`；另检查 `/SMask`、非 1 的 `/ca`/`/CA`、透明组和透明页面背景。位图 dpi 由实际像素量与页面尺寸反算，导出前还按原始像素量禁止低分辨率图上采样冒充达标。
-- EPS：优先解析 `%%HiResBoundingBox`（回退 `%%BoundingBox`）、Type42 字体程序（`sfnts`/`FontFile2`）、`glyphshow` 与实际 `setlinewidth`。
+- TIFF：Pillow 完整解码并读取像素尺寸/DPI 标签/色彩模式/压缩标签(259)/Alpha；尺寸 = 像素 ÷ dpi × 25.4。
+- PDF：PyMuPDF(fitz) 检查单页与可渲染性，读取页面框、逐字体 `extract_font()`、`get_drawings()` 与 `get_text()`；另检查 `/SMask`、非 1 的 `/ca`/`/CA`、透明组和透明页面背景。`get_image_info(xrefs=True)` 的实际显示变换与原始像素量组成 Jacobian，以最大奇异值给出旋转/错切位图的保守有效 dpi。
+- EPS：同时核验 `%%HiResBoundingBox` 与整数 `%%BoundingBox`，读取 Type42 字体程序（`sfnts`/`FontFile2`）、`glyphshow` 和 `setlinewidth`；全局 CTM 缩放计入最终线宽。对 `colorimage` 解析图像矩阵、`concat` 与局部/全局 `scale`，同样按 Jacobian 实测最终有效 dpi。
+- 所有 pass 均由未舍入的原始量判定；报告中的数值仅为显示舍入。低分辨率位图在导出前按原始像素预算限制采样，无法达到要求时如实失败，不用插值冒充原生细节。
 
 ## 环境约束与限制
 
-- 仅使用预装的 `matplotlib`、`numpy`、`Pillow`、`pymupdf`(fitz, 可选)、`pypdf`(可选)；
+- 仅使用预装的 `matplotlib`、`numpy`、`Pillow`、`pymupdf`(fitz)；`pypdf` 可用于独立复核。
+  PDF 固定页面重排、图像软蒙版修复和精确预检需要 fitz，缺失时 PDF 案例失败并留下报告；
   不依赖 Ghostscript / Inkscape 等外部程序。
 - 单案例 120 秒、无外网。
-- 内嵌低分辨率位图如实报告有效 dpi（不插值放大谎称高分辨率）；EPS 原生不支持透明，
-  如需透明会如实报告而非伪造。
+- 内嵌低分辨率位图如实报告有效 dpi，不插值放大谎称高分辨率；EPS 原生不支持 Alpha，
+  `transparency_allowed=true` 仅表示不强制清除透明效果，不声称 EPS 能保留 Alpha。
 - 只做导出与检查，不新建科学内容、不分析数据、不转换非 matplotlib 文件。
